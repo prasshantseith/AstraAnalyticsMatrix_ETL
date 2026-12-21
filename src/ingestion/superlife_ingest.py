@@ -17,7 +17,7 @@ Data never goes before 2020-01-01 (the tables also enforce this).
 import argparse
 import os
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import psycopg2
 
@@ -94,7 +94,7 @@ def main():
     log_id = None
     try:
         config = get_job_config(cursor, job_name)
-        log_id = log_run_start(cursor, job_name, datetime.utcnow())
+        log_id = log_run_start(cursor, job_name, datetime.now(timezone.utc))
         conn.commit()
         if not config["enabled"]:
             set_job_status(cursor, job_name, "skipped")
