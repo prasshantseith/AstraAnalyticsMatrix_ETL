@@ -60,6 +60,7 @@ PIPELINES = [
     {"name": "BSE Index", "script": "src/ingestion/bse_index_ingest.py"},
     {"name": "Commodity Data (Gold/Silver/Copper + 12 more)", "script": "src/ingestion/commodity_data_ingest.py"},
     {"name": "SuperLife ETF Prices (NZX Smart ETFs)", "script": "src/ingestion/superlife_ingest.py"},
+    {"name": "US Indices (Dow Jones, Nasdaq)", "script": "src/ingestion/us_index_ingest.py"},
     {
         "name": "Refresh Date Flags",
         "script": "src/orchestration/call_procedure.py",

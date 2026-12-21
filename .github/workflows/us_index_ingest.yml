@@ -1,0 +1,50 @@
+name: US Indices Ingest (API Trigger)
+
+on:
+  # Daily runs come from daily_incremental_orchestrator.yml. Manual dispatch
+  # loads / reloads the US indices (Dow Jones, Nasdaq Composite) and then
+  # refreshes Indices.IndexPerformance so they show on the Index &
+  # Commodities page straight away.
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Supabase environment'
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: prod
+      start_date:
+        description: 'Reload from this date YYYY-MM-DD (optional; default incremental - an empty index loads from 2020-01-01)'
+        required: false
+        type: string
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Load US indices
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          LOAD_ENV: ${{ inputs.environment }}
+          LOAD_START_DATE: ${{ inputs.start_date }}
+        run: |
+          ARGS=(--environment "$LOAD_ENV")
+          if [ -n "$LOAD_START_DATE" ]; then ARGS+=(--start-date "$LOAD_START_DATE"); fi
+          python src/ingestion/us_index_ingest.py "${ARGS[@]}"
+      - name: Refresh index performance
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          SUPABASE_POSTGRE_PORT: "5432"
+          LOAD_ENV: ${{ inputs.environment }}
+        run: python src/orchestration/call_procedure.py --environment "$LOAD_ENV" --job-name refresh_index_performance --procedure Indices.usp_RefreshIndexPerformance
