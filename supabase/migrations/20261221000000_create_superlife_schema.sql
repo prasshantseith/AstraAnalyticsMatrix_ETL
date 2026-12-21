@@ -36,8 +36,40 @@ CREATE TABLE IF NOT EXISTS "SuperLife".etf_price_daily (
     loaded_at    timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (etf_code, price_date),
     CONSTRAINT ck_etf_price_daily_from_2020 CHECK (price_date >= DATE '2020-01-01')
-);
+)
+PARTITION BY RANGE (price_date);
 
+-- One partition per calendar year, 2020 through 5 years from now (same
+-- pattern as Commodities.CommodityData), plus a DEFAULT partition so a load
+-- never fails on a missing year. Extend with a new migration before it runs
+-- out.
+CREATE TABLE IF NOT EXISTS "SuperLife".etf_price_daily_default
+    PARTITION OF "SuperLife".etf_price_daily DEFAULT;
+
+do $$
+declare
+    end_year int := extract(year from now())::int + 5;
+    y int;
+begin
+    for y in 2020..end_year loop
+        execute format(
+            'create table if not exists "SuperLife".%I partition of "SuperLife".etf_price_daily for values from (%L) to (%L);',
+            'etf_price_daily_' || y::text, make_date(y, 1, 1), make_date(y + 1, 1, 1)
+        );
+    end loop;
+end $$;
+
+-- Indexes on the partitioned parent propagate to every partition.
+-- The primary key (etf_code, price_date) serves one fund's history and the
+-- daily load's MAX(price_date) per ETF. This covering index lets the
+-- "close on/before date X" return look-ups (/superlife/funds,
+-- v_etf_performance) and the chart read adj_close without touching the
+-- table rows.
+CREATE INDEX IF NOT EXISTS ix_etf_price_daily_code_date_cover
+    ON "SuperLife".etf_price_daily (etf_code, price_date DESC)
+    INCLUDE (adj_close, close);
+
+-- Date-range scans across all ETFs (latest-day checks, monitoring).
 CREATE INDEX IF NOT EXISTS ix_etf_price_daily_price_date
     ON "SuperLife".etf_price_daily (price_date);
 
@@ -49,6 +81,12 @@ CREATE TABLE IF NOT EXISTS "SuperLife".etf_distribution (
     PRIMARY KEY (etf_code, ex_date),
     CONSTRAINT ck_etf_distribution_from_2020 CHECK (ex_date >= DATE '2020-01-01')
 );
+
+CREATE INDEX IF NOT EXISTS ix_etf_distribution_ex_date
+    ON "SuperLife".etf_distribution (ex_date);
+
+CREATE INDEX IF NOT EXISTS ix_fund_map_asset_class
+    ON "SuperLife".fund_map (asset_class);
 
 CREATE OR REPLACE VIEW "SuperLife".v_etf_month_end AS
 WITH clean AS (
