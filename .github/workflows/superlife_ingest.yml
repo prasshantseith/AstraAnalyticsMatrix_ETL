@@ -1,0 +1,58 @@
+name: SuperLife ETF Prices (API Trigger)
+
+on:
+  # Daily incremental runs come from daily_incremental_orchestrator.yml
+  # (same as the other pipelines). This workflow is manual-dispatch only:
+  # "full" reloads everything from start_date (2020-01-01 by default and at
+  # the earliest) - run it once after the migration, then occasionally,
+  # since adjusted closes for older dates change after each distribution.
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target Supabase environment'
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: prod
+      mode:
+        description: 'full = reload from start_date; incremental = last 45 days per ETF'
+        required: true
+        type: choice
+        options:
+          - full
+          - incremental
+        default: full
+      start_date:
+        description: 'Full mode start date YYYY-MM-DD (optional; default and earliest 2020-01-01)'
+        required: false
+        type: string
+      etf:
+        description: 'Only load this ETF code (optional, e.g. USF)'
+        required: false
+        type: string
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Run SuperLife ETF load
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          LOAD_ENV: ${{ inputs.environment }}
+          LOAD_MODE: ${{ inputs.mode }}
+          LOAD_START_DATE: ${{ inputs.start_date }}
+          LOAD_ETF: ${{ inputs.etf }}
+        run: |
+          ARGS=(--environment "$LOAD_ENV" --mode "$LOAD_MODE")
+          if [ -n "$LOAD_START_DATE" ]; then ARGS+=(--start-date "$LOAD_START_DATE"); fi
+          if [ -n "$LOAD_ETF" ]; then ARGS+=(--etf "$LOAD_ETF"); fi
+          python src/ingestion/superlife_ingest.py "${ARGS[@]}"
