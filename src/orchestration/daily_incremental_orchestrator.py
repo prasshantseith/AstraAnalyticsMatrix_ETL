@@ -59,6 +59,7 @@ PIPELINES = [
     {"name": "NSE Index Daily Snapshot", "script": "src/ingestion/nse_index_daily_snapshot_ingest.py"},
     {"name": "BSE Index", "script": "src/ingestion/bse_index_ingest.py"},
     {"name": "Commodity Data (Gold/Silver/Copper + 12 more)", "script": "src/ingestion/commodity_data_ingest.py"},
+    {"name": "SuperLife ETF Prices (NZX Smart ETFs)", "script": "src/ingestion/superlife_ingest.py"},
     {
         "name": "Refresh Date Flags",
         "script": "src/orchestration/call_procedure.py",

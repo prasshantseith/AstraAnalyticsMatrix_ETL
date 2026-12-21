@@ -1,0 +1,176 @@
+"""Load daily prices for the Smart ETFs behind the SuperLife sector funds.
+
+Writes SuperLife.etf_price_daily (raw OHLC, adjusted close, volume, thin-trade
+flag) and SuperLife.etf_distribution, for every enabled row in
+SuperLife.fund_map. Source: Yahoo Finance chart API (<code>.NZ).
+
+Modes:
+  --mode incremental (default, run daily by the orchestrator)
+      per ETF, re-load from (last loaded date - LOOKBACK_DAYS) and upsert;
+      a new ETF with no rows yet starts at 2020-01-01. The look-back matters
+      because adjusted closes for past dates change after every distribution.
+  --mode full (superlife_ingest.yml, run occasionally)
+      reload everything from --start-date (default and earliest 2020-01-01).
+
+Data never goes before 2020-01-01 (the tables also enforce this).
+"""
+import argparse
+import os
+import sys
+from datetime import date, datetime, timedelta, timezone
+
+import psycopg2
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from utils.db import execute_values_counted
+from utils.etl_job import get_job_config, log_run_end, log_run_start, set_job_status
+from utils.keyvault import get_db_dsn
+from utils.yahoo_finance import fetch_chart_with_adjclose
+
+EARLIEST_DATE = date(2020, 1, 1)
+LOOKBACK_DAYS = 45
+MIN_VOLUME = 2000  # closes on days below this volume are flagged as thin trades
+
+JOB_BY_MODE = {"incremental": "superlife_ingest", "full": "superlife_backfill"}
+
+PRICE_SQL = """
+    INSERT INTO "SuperLife".etf_price_daily
+        (price_date, etf_code, open, high, low, close, adj_close, volume, thin_trade)
+    VALUES %s
+    ON CONFLICT (etf_code, price_date) DO UPDATE SET
+        open = EXCLUDED.open,
+        high = EXCLUDED.high,
+        low = EXCLUDED.low,
+        close = EXCLUDED.close,
+        adj_close = EXCLUDED.adj_close,
+        volume = EXCLUDED.volume,
+        thin_trade = EXCLUDED.thin_trade,
+        loaded_at = now()
+"""
+
+DIST_SQL = """
+    INSERT INTO "SuperLife".etf_distribution (etf_code, ex_date, amount)
+    VALUES %s
+    ON CONFLICT (etf_code, ex_date) DO UPDATE SET
+        amount = EXCLUDED.amount,
+        loaded_at = now()
+"""
+
+
+def connect_to_postgres(environment):
+    return psycopg2.connect(get_db_dsn(environment), connect_timeout=15)
+
+
+def price_values(etf_code, rows):
+    by_date = {}
+    for r in rows:  # Yahoo can repeat today's candle - keep the last one per date
+        if r["trade_date"] >= EARLIEST_DATE:
+            by_date[r["trade_date"]] = r
+    values = []
+    for d, r in sorted(by_date.items()):
+        volume = int(r["volume"] or 0)
+        values.append((d, etf_code, r["open"], r["high"], r["low"], r["close"], r["adj_close"], volume, volume < MIN_VOLUME))
+    return values
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--environment", default=None)
+    parser.add_argument("--mode", choices=["incremental", "full"], default="incremental")
+    parser.add_argument(
+        "--start-date",
+        type=date.fromisoformat,
+        default=EARLIEST_DATE,
+        help="full mode only: reload from this date (never earlier than 2020-01-01)",
+    )
+    parser.add_argument("--etf", default=None, help="Only load this ETF code (e.g. USF)")
+    args = parser.parse_args()
+    job_name = JOB_BY_MODE[args.mode]
+    full_start = max(args.start_date, EARLIEST_DATE)
+
+    conn = connect_to_postgres(args.environment)
+    cursor = conn.cursor()
+    log_id = None
+    try:
+        config = get_job_config(cursor, job_name)
+        log_id = log_run_start(cursor, job_name, datetime.now(timezone.utc))
+        conn.commit()
+        if not config["enabled"]:
+            set_job_status(cursor, job_name, "skipped")
+            log_run_end(cursor, log_id, "skipped")
+            conn.commit()
+            return
+
+        query = 'SELECT etf_code, yahoo_ticker FROM "SuperLife".fund_map WHERE enabled'
+        params = ()
+        if args.etf:
+            query += " AND etf_code = %s"
+            params = (args.etf.upper(),)
+        cursor.execute(query + " ORDER BY etf_code", params)
+        etfs = cursor.fetchall()
+
+        cursor.execute('SELECT etf_code, MAX(price_date) FROM "SuperLife".etf_price_daily GROUP BY etf_code')
+        last_loaded = dict(cursor.fetchall())
+
+        today = date.today()
+        total_prices = total_dist = thin = 0
+        failed = []
+        for etf_code, ticker in etfs:
+            if args.mode == "full":
+                start = full_start
+            elif etf_code in last_loaded:
+                start = max(last_loaded[etf_code] - timedelta(days=LOOKBACK_DAYS), EARLIEST_DATE)
+            else:
+                start = EARLIEST_DATE
+
+            try:
+                rows, dividends = fetch_chart_with_adjclose(ticker, start_date=start, end_date=today)
+            except Exception as exc:  # one bad ticker shouldn't stop the rest
+                print(f"{etf_code}: fetch failed - {exc}")
+                failed.append(etf_code)
+                continue
+
+            values = price_values(etf_code, rows)
+            dist = [(etf_code, d, amt) for d, amt in dividends if d >= max(start, EARLIEST_DATE)]
+            if values:
+                total_prices += execute_values_counted(cursor, PRICE_SQL, values)
+                thin += sum(1 for v in values if v[-1])
+            if dist:
+                total_dist += execute_values_counted(cursor, DIST_SQL, dist)
+            conn.commit()
+            print(f"{etf_code}: {start} to {today}, {len(values)} prices, {len(dist)} distributions")
+
+        if failed and len(failed) == len(etfs):
+            raise RuntimeError(f"All {len(etfs)} ETF downloads failed: {', '.join(failed)}")
+
+        cursor.execute('SELECT MAX(price_date) FROM "SuperLife".etf_price_daily')
+        watermark = cursor.fetchone()[0]
+        status = "success" if not failed else "partial"
+        set_job_status(cursor, job_name, status)
+        log_run_end(
+            cursor, log_id, status, rows_updated=total_prices,
+            watermark_value=str(watermark) if watermark else None,
+            error_message=f"fetch failed: {', '.join(failed)}" if failed else None,
+        )
+        conn.commit()
+        print(
+            f"SuperLife {args.mode} load completed. Prices upserted: {total_prices}, "
+            f"distributions: {total_dist}, thin-trade days: {thin}, latest date: {watermark}"
+        )
+        if failed:
+            print(f"Failed ETFs: {', '.join(failed)}")
+    except Exception as exc:
+        conn.rollback()
+        set_job_status(cursor, job_name, "failed")
+        if log_id is not None:
+            log_run_end(cursor, log_id, "failed", error_message=str(exc))
+        conn.commit()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()
