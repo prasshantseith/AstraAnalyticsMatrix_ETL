@@ -36,7 +36,10 @@ MIN_VOLUME = 2000  # closes on days below this volume are flagged as thin trades
 # (10:00-16:45). Yahoo's candle for the current day is then a live intraday
 # quote, not the close - and Yahoo sometimes drops that day later, which left
 # a stale intraday price behind. So today's candle is only saved after this
-# NZ time, and prices Yahoo no longer returns are removed (see prune below).
+# NZ time, and any stored price dated after the last final close is removed
+# (see prune below). Final closes are never pruned: Yahoo sometimes blanks a
+# past day's daily candle for a while (close = null, e.g. 21-22 Dec 2026),
+# and deleting the stored close then lost good data until Yahoo refilled it.
 NZ_TZ = ZoneInfo("Pacific/Auckland")
 NZX_FINAL_AFTER = time(18, 0)
 
@@ -91,7 +94,7 @@ def last_final_date(now_nz=None):
 
 PRUNE_SQL = """
     DELETE FROM "SuperLife".etf_price_daily
-    WHERE etf_code = %s AND price_date >= %s AND NOT (price_date = ANY(%s))
+    WHERE etf_code = %s AND price_date > %s
 """
 
 
@@ -158,13 +161,12 @@ def main():
             if values:
                 total_prices += execute_values_counted(cursor, PRICE_SQL, values)
                 thin += sum(1 for v in values if v[-1])
-                # Yahoo returned this window: a date in it that Yahoo no longer
-                # has (or that is after the last final close) was an intraday
-                # quote / dropped candle - remove it so it can't price anything.
-                # Only the incremental look-back window is pruned.
-                if args.mode == "incremental":
-                    cursor.execute(PRUNE_SQL, (etf_code, values[0][0], [v[0] for v in values]))
-                    pruned += cursor.rowcount
+            # A stored price dated after the last final close is an intraday
+            # quote - remove it so it can't price anything. Closes on or before
+            # final_date are kept even if Yahoo's daily series is blank there.
+            if args.mode == "incremental":
+                cursor.execute(PRUNE_SQL, (etf_code, final_date))
+                pruned += cursor.rowcount
             if dist:
                 total_dist += execute_values_counted(cursor, DIST_SQL, dist)
             conn.commit()
