@@ -17,7 +17,8 @@ Data never goes before 2020-01-01 (the tables also enforce this).
 import argparse
 import os
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import psycopg2
 
@@ -31,6 +32,13 @@ from utils.yahoo_finance import fetch_chart_with_adjclose
 EARLIEST_DATE = date(2020, 1, 1)
 LOOKBACK_DAYS = 45
 MIN_VOLUME = 2000  # closes on days below this volume are flagged as thin trades
+# The orchestrator also runs at 12:00 and 16:00 NZ time, while NZX is open
+# (10:00-16:45). Yahoo's candle for the current day is then a live intraday
+# quote, not the close - and Yahoo sometimes drops that day later, which left
+# a stale intraday price behind. So today's candle is only saved after this
+# NZ time, and prices Yahoo no longer returns are removed (see prune below).
+NZ_TZ = ZoneInfo("Pacific/Auckland")
+NZX_FINAL_AFTER = time(18, 0)
 
 JOB_BY_MODE = {"incremental": "superlife_ingest", "full": "superlife_backfill"}
 
@@ -74,6 +82,19 @@ def price_values(etf_code, rows):
     return values
 
 
+def last_final_date(now_nz=None):
+    """Latest NZ trading date whose candle is a final close."""
+    now_nz = now_nz or datetime.now(NZ_TZ)
+    today = now_nz.date()
+    return today if now_nz.time() >= NZX_FINAL_AFTER else today - timedelta(days=1)
+
+
+PRUNE_SQL = """
+    DELETE FROM "SuperLife".etf_price_daily
+    WHERE etf_code = %s AND price_date >= %s AND NOT (price_date = ANY(%s))
+"""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--environment", default=None)
@@ -114,7 +135,8 @@ def main():
         last_loaded = dict(cursor.fetchall())
 
         today = date.today()
-        total_prices = total_dist = thin = 0
+        final_date = last_final_date()
+        total_prices = total_dist = thin = pruned = 0
         failed = []
         for etf_code, ticker in etfs:
             if args.mode == "full":
@@ -131,15 +153,22 @@ def main():
                 failed.append(etf_code)
                 continue
 
-            values = price_values(etf_code, rows)
+            values = [v for v in price_values(etf_code, rows) if v[0] <= final_date]
             dist = [(etf_code, d, amt) for d, amt in dividends if d >= max(start, EARLIEST_DATE)]
             if values:
                 total_prices += execute_values_counted(cursor, PRICE_SQL, values)
                 thin += sum(1 for v in values if v[-1])
+                # Yahoo returned this window: a date in it that Yahoo no longer
+                # has (or that is after the last final close) was an intraday
+                # quote / dropped candle - remove it so it can't price anything.
+                # Only the incremental look-back window is pruned.
+                if args.mode == "incremental":
+                    cursor.execute(PRUNE_SQL, (etf_code, values[0][0], [v[0] for v in values]))
+                    pruned += cursor.rowcount
             if dist:
                 total_dist += execute_values_counted(cursor, DIST_SQL, dist)
             conn.commit()
-            print(f"{etf_code}: {start} to {today}, {len(values)} prices, {len(dist)} distributions")
+            print(f"{etf_code}: {start} to {final_date}, {len(values)} prices, {len(dist)} distributions")
 
         if failed and len(failed) == len(etfs):
             raise RuntimeError(f"All {len(etfs)} ETF downloads failed: {', '.join(failed)}")
@@ -156,7 +185,8 @@ def main():
         conn.commit()
         print(
             f"SuperLife {args.mode} load completed. Prices upserted: {total_prices}, "
-            f"distributions: {total_dist}, thin-trade days: {thin}, latest date: {watermark}"
+            f"distributions: {total_dist}, thin-trade days: {thin}, stale prices removed: {pruned}, "
+            f"latest date: {watermark}"
         )
         if failed:
             print(f"Failed ETFs: {', '.join(failed)}")
