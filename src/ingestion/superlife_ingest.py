@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from utils.db import execute_values_counted
 from utils.etl_job import get_job_config, log_run_end, log_run_start, set_job_status
 from utils.keyvault import get_db_dsn
-from utils.yahoo_finance import fetch_chart_with_adjclose
+from utils.yahoo_finance import fetch_chart_with_adjclose, fetch_daily_from_hourly
 
 EARLIEST_DATE = date(2020, 1, 1)
 LOOKBACK_DAYS = 45
@@ -83,6 +83,29 @@ def price_values(etf_code, rows):
         volume = int(r["volume"] or 0)
         values.append((d, etf_code, r["open"], r["high"], r["low"], r["close"], r["adj_close"], volume, volume < MIN_VOLUME))
     return values
+
+
+def add_hourly_fallback(ticker, rows, blank_dates):
+    """Yahoo sometimes leaves a day's daily candle blank (close = null, e.g.
+    21-22 Dec 2026) while its hourly bars exist. Fill those days from the
+    hourly bars; adj_close keeps the adj/close ratio of the nearest earlier
+    day. Yahoo's real daily candle overwrites this (upsert) once it returns."""
+    if not blank_dates:
+        return rows
+    try:
+        hourly = fetch_daily_from_hourly(ticker, blank_dates)
+    except Exception as exc:  # fallback only - never fail the load for it
+        print(f"{ticker}: hourly fallback failed - {exc}")
+        return rows
+    by_date = sorted(rows, key=lambda r: r["trade_date"])
+    added = []
+    for d, h in sorted(hourly.items()):
+        prev = [r for r in by_date if r["trade_date"] < d and r["close"]]
+        ratio = (prev[-1]["adj_close"] / prev[-1]["close"]) if prev else 1.0
+        added.append({**h, "adj_close": h["close"] * ratio})
+    if added:
+        print(f"{ticker}: filled from hourly bars: {', '.join(str(r['trade_date']) for r in added)}")
+    return rows + added
 
 
 def last_final_date(now_nz=None):
@@ -150,7 +173,9 @@ def main():
                 start = EARLIEST_DATE
 
             try:
-                rows, dividends = fetch_chart_with_adjclose(ticker, start_date=start, end_date=today)
+                blanks = []
+                rows, dividends = fetch_chart_with_adjclose(ticker, start_date=start, end_date=today, blank_dates=blanks)
+                rows = add_hourly_fallback(ticker, rows, [d for d in blanks if d <= final_date])
             except Exception as exc:  # one bad ticker shouldn't stop the rest
                 print(f"{etf_code}: fetch failed - {exc}")
                 failed.append(etf_code)
