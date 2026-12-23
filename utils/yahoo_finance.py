@@ -52,7 +52,7 @@ def fetch_ohlc(symbol, start_date=None, end_date=None, timeout=30):
     return rows
 
 
-def fetch_chart_with_adjclose(symbol, start_date=None, end_date=None, timeout=30):
+def fetch_chart_with_adjclose(symbol, start_date=None, end_date=None, timeout=30, blank_dates=None):
     """Daily OHLC + adjusted close + distributions for a Yahoo symbol.
 
     Unlike fetch_ohlc, dates are taken in the exchange's own time zone
@@ -61,6 +61,8 @@ def fetch_chart_with_adjclose(symbol, start_date=None, end_date=None, timeout=30
 
     Returns (rows, dividends): rows carry trade_date/open/high/low/close/
     adj_close/volume; dividends is a list of (ex_date, amount).
+    If blank_dates is a list, the dates whose daily candle exists but has no
+    close (a Yahoo data gap) are appended to it.
     """
     period1 = 0
     if start_date:
@@ -92,6 +94,8 @@ def fetch_chart_with_adjclose(symbol, start_date=None, end_date=None, timeout=30
     for i, ts in enumerate(timestamps):
         close = quote["close"][i]
         if close is None:
+            if blank_dates is not None:
+                blank_dates.append(local_date(ts))
             continue
         rows.append(
             {
@@ -111,3 +115,44 @@ def fetch_chart_with_adjclose(symbol, start_date=None, end_date=None, timeout=30
     ]
     dividends.sort()
     return rows, dividends
+
+
+def fetch_daily_from_hourly(symbol, dates, timeout=30):
+    """Build daily OHLC + volume from Yahoo's 60-minute bars for the given
+    exchange-local dates - a fallback for days whose daily candle Yahoo has
+    left blank. Open = first bar's open, high / low = max / min, close = last
+    bar's close, volume = sum. Approximate: the last hourly bar can differ
+    from the official close (closing auction). Returns {date: row}.
+    """
+    dates = set(dates)
+    if not dates:
+        return {}
+    period1 = int(datetime.combine(min(dates) - timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+    period2 = int(datetime.combine(max(dates) + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+    url = f"{CHART_URL.format(symbol=symbol)}?period1={period1}&period2={period2}&interval=60m"
+    request = urllib.request.Request(url, headers=REQUEST_HEADERS)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.load(response)
+    result = payload["chart"]["result"]
+    if not result:
+        return {}
+    chart = result[0]
+    offset = timedelta(seconds=chart.get("meta", {}).get("gmtoffset") or 0)
+    quote = chart["indicators"]["quote"][0]
+    out = {}
+    for i, ts in enumerate(chart.get("timestamp") or []):
+        d = (datetime.fromtimestamp(ts, tz=timezone.utc) + offset).date()
+        c = quote["close"][i]
+        if d not in dates or c is None:
+            continue
+        o, h, lo, v = quote["open"][i], quote["high"][i], quote["low"][i], quote["volume"][i] or 0
+        r = out.get(d)
+        if r is None:
+            out[d] = {"trade_date": d, "open": o if o is not None else c, "high": h if h is not None else c,
+                      "low": lo if lo is not None else c, "close": c, "volume": v}
+        else:
+            r["high"] = max(r["high"], h if h is not None else c)
+            r["low"] = min(r["low"], lo if lo is not None else c)
+            r["close"] = c
+            r["volume"] += v
+    return out
